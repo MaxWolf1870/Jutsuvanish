@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Jutsu de humo</title>
+<style>
+:root{--tinta:#14213d;--papel:#f3f6fb;--sello:#d7263d;--chakra:#4cc9f0}
+*{box-sizing:border-box;margin:0;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}
+html,body{height:100%;overflow:hidden;background:var(--tinta);color:var(--papel);font:16px system-ui,sans-serif;touch-action:none}
+#c{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+video{position:fixed;width:1px;height:1px;opacity:0;pointer-events:none}
+.capa{position:fixed;left:0;right:0;display:flex;justify-content:center;flex-wrap:wrap;gap:10px;padding:12px;text-align:center}
+#estado{top:env(safe-area-inset-top);pointer-events:none}
+#estado span{background:#14213dcc;padding:8px 14px;border-radius:6px}
+#botones{bottom:env(safe-area-inset-bottom);justify-content:flex-end}
+button{border:2px solid var(--papel);background:#14213dcc;color:var(--papel);border-radius:6px;padding:12px 16px;font:600 15px system-ui}
+#inicio{position:fixed;inset:0;display:grid;place-content:center;justify-items:center;gap:18px;padding:24px;text-align:center;background:var(--tinta)}
+h1{font:900 clamp(36px,9vw,72px) Georgia,serif}
+#iniciar{background:var(--sello);font-size:19px;padding:18px 24px}
+#cuenta{position:fixed;inset:0;display:grid;place-items:center;font:900 30vmin Georgia,serif;text-shadow:0 0 20px #000;pointer-events:none}
+#barra{position:fixed;left:20%;right:20%;bottom:90px;height:12px;border:2px solid var(--papel);border-radius:6px;opacity:0}
+#relleno{height:100%;width:0;background:var(--chakra)}
+[hidden],.limpio #botones,.limpio #estado,.limpio #barra{display:none!important}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="c"></canvas>
+<div id="estado" class="capa" hidden><span id="msg"></span></div>
+<div id="barra"><div id="relleno"></div></div>
+<div id="cuenta"></div>
+<div id="botones" class="capa" hidden>
+  <button id="jutsu">Probar jutsu</button>
+  <button id="volver">Reaparecer</button>
+  <button id="fondo">Capturar fondo</button>
+  <button id="espejo">Espejo</button>
+</div>
+<div id="inicio">
+  <h1>Jutsu de humo</h1>
+  <p>Apoya la tablet en un lugar fijo. Al iniciar, sal del cuadro durante la cuenta.</p>
+  <button id="iniciar">Iniciar cámara y capturar fondo</button>
+  <p id="error"></p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1.1675465747/selfie_segmentation.js" crossorigin="anonymous"></script>
+<script>
+const $=id=>document.getElementById(id);
+const v=$('v'), c=$('c'), x=c.getContext('2d');
+const lienzo=()=>document.createElement('canvas');
+const plate=lienzo(), recorte=lienzo(), temp=lienzo(), entrada=lienzo(), mini=lienzo();
+const miniX=mini.getContext('2d',{willReadFrequently:true});
+mini.width=48; mini.height=48;
+
+let hands, seg, audio, W=0, H=0;
+let listo=false, hayFondo=false, contando=false, espejo=true, ocupado=false;
+let oculto=false, efecto=null, humo=[], puntos=[];
+let carga=0, tipoCarga='', antes=0, ultimaIA=0, tick=0, bloqueo=0;
+let manos=[], vistasManos=0, dosJuntas=0, ultimoFondo=0;
+
+const decir=t=>$('msg').textContent=t;
+
+/* ---------- Sonido ---------- */
+function tono(f1,f2,dur,tipo,vol,delay=0){
+  const t=audio.currentTime+delay, o=audio.createOscillator(), g=audio.createGain();
+  o.type=tipo; o.frequency.setValueAtTime(f1,t);
+  o.frequency.exponentialRampToValueAtTime(f2,t+dur);
+  g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(.001,t+dur);
+  o.connect(g).connect(audio.destination); o.start(t); o.stop(t+dur);
+}
+function puf(delay=0){
+  const t=audio.currentTime+delay, n=audio.sampleRate*.8;
+  const b=audio.createBuffer(1,n,audio.sampleRate), d=b.getChannelData(0);
+  for(let i=0;i<n;i++) d[i]=(Math.random()*2-1)*Math.pow(1-i/n,2);
+  const s=audio.createBufferSource(), f=audio.createBiquadFilter(), g=audio.createGain();
+  s.buffer=b; f.type='lowpass';
+  f.frequency.setValueAtTime(3500,t); f.frequency.exponentialRampToValueAtTime(250,t+.7);
+  g.gain.value=.8; s.connect(f).connect(g).connect(audio.destination); s.start(t);
+  tono(140,40,.3,'sine',.7,delay);
+}
+const sonidoSello=()=>{tono(880,880,.12,'square',.12);tono(1320,1760,.2,'triangle',.25,.09)};
+
+/* ---------- Humo ---------- */
+const nube=lienzo(); nube.width=nube.height=256;
+(function(){
+  const g=nube.getContext('2d');
+  const bolas=[[128,128,70],[70,140,48],[188,138,50],[100,80,48],[162,82,45],[105,180,45],[165,178,47]];
+  for(const [color,dx,dy,k] of [['#8d99ae',0,0,1.08],['#d5dbe6',0,-3,1],['#fff',-8,-13,.72]]){
+    g.fillStyle=color;
+    for(const [bx,by,r] of bolas){g.beginPath();g.arc(bx+dx,by+dy,r*k,0,7);g.fill()}
+  }
+})();
+
+function explotar(cantidad){
+  const base=Math.min(W,H);
+  humo=[];
+  for(let i=0;i<cantidad;i++){
+    const p=puntos.length?puntos[Math.random()*puntos.length|0]
+      :[.3+Math.random()*.4,.25+Math.random()*.7];
+    const a=Math.random()*6.28, vel=base*(.08+Math.random()*.35);
+    humo.push({x:p[0]*W,y:p[1]*H,vx:Math.cos(a)*vel,vy:Math.sin(a)*vel-base*.08,
+      r:base*(.12+Math.random()*.18),rot:Math.random()*6.28,
+      t:-Math.random()*.15,vida:1.1+Math.random()*.9});
+  }
+}
+function pintarHumo(dt){
+  for(const p of humo){
+    p.t+=dt; if(p.t<0||p.t>p.vida) continue;
+    p.x+=p.vx*dt; p.y+=p.vy*dt; p.vx*=.96; p.vy*=.96;
+    const k=p.t/p.vida, r=p.r*(.35+1.1*Math.min(1,p.t*4)+k*.4);
+    x.save(); x.translate(p.x,p.y); x.rotate(p.rot+k*.5);
+    x.globalAlpha=k<.55?1:(1-k)/.45;
+    x.drawImage(nube,-r,-r,r*2,r*2); x.restore();
+  }
+  humo=humo.filter(p=>p.t<=p.vida);
+}
+
+/* ---------- Efecto ---------- */
+function activar(desaparecer){
+  if(!hayFondo||efecto||contando||oculto===desaparecer) return;
+  efecto={t:0,desaparecer};
+  carga=0; bloqueo=performance.now()+2000;
+  if(desaparecer){sonidoSello();puf(.15)} else puf();
+  explotar(desaparecer?80:45);
+  decir(desaparecer?'Muestra una mano abierta para volver':'Junta las manos en sello para desaparecer');
+}
+
+/* ---------- Visión ---------- */
+function alSegmentar(r){
+  const w=r.image.width, h=r.image.height;
+  if(recorte.width!==w||recorte.height!==h){recorte.width=w;recorte.height=h}
+  const g=recorte.getContext('2d');
+  g.globalCompositeOperation='copy'; g.drawImage(r.segmentationMask,0,0,w,h);
+  g.globalCompositeOperation='source-in'; g.drawImage(r.image,0,0,w,h);
+
+  miniX.clearRect(0,0,48,48); miniX.drawImage(r.segmentationMask,0,0,48,48);
+  const d=miniX.getImageData(0,0,48,48).data;
+  puntos=[];
+  for(let i=0;i<2304;i++) if(d[i*4+3]>128) puntos.push([(i%48)/48,(i/48|0)/48]);
+
+  // Refresco del fondo: solo donde no hay persona (máscara agrandada)
+  const ahora=performance.now();
+  if(hayFondo&&!oculto&&!efecto&&!contando&&ahora-ultimoFondo>1500&&ahora-vistasManos>1500){
+    ultimoFondo=ahora;
+    const t=temp.getContext('2d'), m=W*.05;
+    t.globalCompositeOperation='copy'; t.drawImage(v,0,0,W,H);
+    t.globalCompositeOperation='destination-out';
+    for(const dx of [-m,0,m]) for(const dy of [-m,0,m]) t.drawImage(r.segmentationMask,dx,dy,W,H);
+    const p=plate.getContext('2d');
+    p.globalAlpha=.2; p.drawImage(temp,0,0); p.globalAlpha=1;
+  }
+}
+
+function forma(lm){
+  const d=(a,b)=>Math.hypot((lm[a].x-lm[b].x)*W,(lm[a].y-lm[b].y)*H);
+  const ext=[[8,6],[12,10],[16,14],[20,18]].map(([p,m])=>d(p,0)>d(m,0)*1.15);
+  return {
+    sello:ext[0]&&ext[1]&&!ext[2]&&!ext[3]&&lm[8].y<lm[5].y,
+    abierta:ext.every(Boolean)&&lm[12].y<lm[0].y,
+    cx:(lm[0].x+lm[9].x)/2*W, cy:(lm[0].y+lm[9].y)/2*H, tam:d(0,9)
+  };
+}
+function alDetectar(r){
+  manos=(r.multiHandLandmarks||[]).map(forma);
+  if(manos.length) vistasManos=performance.now();
+}
+function gesto(dt,ahora){
+  let tipo='';
+  if(hayFondo&&!efecto&&!contando&&ahora>bloqueo){
+    if(!oculto){
+      const [a,b]=manos;
+      if(b){
+        const dist=Math.hypot(a.cx-b.cx,a.cy-b.cy)/((a.tam+b.tam)/2);
+        if(dist<1.8) dosJuntas=ahora;
+        if(dist<1.1||(dist<1.8&&(a.sello||b.sello))) tipo='sello';
+      } else if(a&&a.sello&&ahora-dosJuntas<1500){
+        tipo='sello'; // al cruzarse, a veces solo se ve una mano
+        dosJuntas=ahora;
+      }
+    } else if(manos.length===1&&manos[0].abierta) tipo='abierta';
+  }
+  if(tipo) tipoCarga=tipo;
+  carga=Math.max(0,Math.min(1,carga+(tipo?dt/.5:-dt/.3)));
+  $('barra').style.opacity=carga>0?1:0;
+  $('relleno').style.width=carga*100+'%';
+  if(carga>=1) activar(tipoCarga==='sello');
+}
+
+async function analizar(){
+  ocupado=true;
+  try{
+    const lado=tick%4===0?256:384, k=lado/Math.max(W,H);
+    entrada.width=Math.round(W*k); entrada.height=Math.round(H*k);
+    entrada.getContext('2d').drawImage(v,0,0,entrada.width,entrada.height);
+    if(tick++%4===0) await seg.send({image:entrada});
+    else await hands.send({image:entrada});
+  }catch(e){decir('Falló la detección. Recarga la página.');console.error(e)}
+  ocupado=false;
+}
+
+/* ---------- Bucle ---------- */
+function ajustar(){
+  if(!v.videoWidth||(v.videoWidth===W&&v.videoHeight===H)) return;
+  W=c.width=plate.width=temp.width=v.videoWidth;
+  H=c.height=plate.height=temp.height=v.videoHeight;
+  seg.setOptions({modelSelection:W>H?1:0});
+  if(hayFondo){hayFondo=oculto=false;efecto=null;decir('La pantalla giró. Captura el fondo otra vez.');document.body.classList.remove('limpio')}
+}
+function bucle(ahora){
+  requestAnimationFrame(bucle);
+  const dt=Math.min(.05,(ahora-antes)/1000); antes=ahora;
+  if(!listo||v.readyState<2) return;
+  ajustar();
+  if(!ocupado&&ahora-ultimaIA>66){ultimaIA=ahora;analizar()}
+  gesto(dt,ahora);
+
+  x.save();
+  if(espejo){x.translate(W,0);x.scale(-1,1)}
+  let ver=oculto, fundido=0;
+  if(efecto){
+    efecto.t+=dt;
+    if(efecto.t>.35){
+      oculto=ver=efecto.desaparecer;
+      if(efecto.desaparecer) fundido=Math.max(0,1-(efecto.t-.35)/.3);
+    }
+  }
+  x.drawImage(ver?plate:v,0,0,W,H);
+  if(fundido&&recorte.width){x.globalAlpha=fundido;x.drawImage(recorte,0,0,W,H)}
+  x.globalAlpha=1;
+  pintarHumo(dt);
+  x.restore();
+  if(efecto&&efecto.t>.7) efecto=null;
+}
+
+/* ---------- Inicio y controles ---------- */
+async function capturar(){
+  if(contando) return;
+  contando=true; oculto=false; efecto=null; humo=[];
+  $('botones').hidden=true;
+  for(let n=3;n>0;n--){
+    $('cuenta').textContent=n; decir('Sal del cuadro'); tono(600,600,.1,'sine',.2);
+    await new Promise(r=>setTimeout(r,1000));
+  }
+  plate.getContext('2d').drawImage(v,0,0,W,H);
+  hayFondo=true; contando=false; bloqueo=performance.now()+1500;
+  $('cuenta').textContent=''; $('botones').hidden=false;
+  tono(900,1200,.2,'sine',.2);
+  decir('Fondo guardado. Haz el sello. Toca la pantalla para ocultar la interfaz.');
+}
+
+$('iniciar').onclick=async()=>{
+  const b=$('iniciar'); b.disabled=true; b.textContent='Cargando…';
+  try{
+    audio=new (window.AudioContext||window.webkitAudioContext)(); audio.resume();
+    if(!navigator.mediaDevices) throw new Error('Abre la página con https:// o localhost.');
+    v.srcObject=await navigator.mediaDevices.getUserMedia({audio:false,
+      video:{facingMode:'user',width:{ideal:960},height:{ideal:540},frameRate:{ideal:30,max:30}}});
+    await v.play();
+    const cdn=(p)=>f=>`https://cdn.jsdelivr.net/npm/@mediapipe/${p}/${f}`;
+    seg=new SelfieSegmentation({locateFile:cdn('selfie_segmentation@0.1.1675465747')});
+    seg.setOptions({modelSelection:1}); seg.onResults(alSegmentar);
+    await seg.initialize(); // en serie: en paralelo pueden chocar
+    hands=new Hands({locateFile:cdn('hands@0.4.1675469240')});
+    hands.setOptions({maxNumHands:2,modelComplexity:0,minDetectionConfidence:.6,minTrackingConfidence:.5});
+    hands.onResults(alDetectar);
+    await hands.initialize();
+    listo=true; ajustar();
+    $('inicio').hidden=true; $('estado').hidden=false;
+    navigator.wakeLock?.request('screen').catch(()=>{});
+    capturar();
+  }catch(e){
+    $('error').textContent='No se pudo iniciar: '+e.message;
+    b.disabled=false; b.textContent='Reintentar';
+    v.srcObject?.getTracks().forEach(t=>t.stop());
+  }
+};
+c.addEventListener('pointerdown',()=>{if(listo)document.body.classList.toggle('limpio')});
+$('jutsu').onclick=()=>activar(true);
+$('volver').onclick=()=>activar(false);
+$('fondo').onclick=capturar;
+$('espejo').onclick=()=>espejo=!espejo;
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&listo){v.play();audio.resume()}});
+requestAnimationFrame(bucle);
+</script>
+</body>
+</html>
